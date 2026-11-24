@@ -1940,3 +1940,75 @@ end
         end
     end
 end
+
+# Calling a command runs it on its argument and returns its output as a `Base.CmdOutput`.
+@testset "callable commands" begin
+    @test `$printfcmd "b\na\n"`() isa Base.CmdOutput
+    @test collect(`$printfcmd "b\na\n"`()) == ["b", "a"]
+    @test isempty(truecmd())
+
+    @test "abc\n" |> catcmd == Base.CmdOutput("abc\n")
+    @test "abc" |> catcmd == Base.CmdOutput("abc")
+    @test SubString("xabc", 2) |> catcmd == Base.CmdOutput("abc")
+    @test "" |> catcmd == Base.CmdOutput("")
+    @test "<$("abc\n" |> catcmd)>" == "<abc>"
+    @test (Base.CmdOutput("a\r\nb") |> catcmd).text == "a\r\nb"
+
+    @test collect(["b", "a"] |> sortcmd) == ["a", "b"]
+    @test collect([10, 9] |> `$sortcmd -n`) == ["9", "10"]
+    @test String[] |> catcmd == Base.CmdOutput("")
+    @test codeunits("a\nb") |> catcmd == Base.CmdOutput("a\nb")
+    @test UInt8[0x61, 0x00, 0x0a] |> catcmd == Base.CmdOutput("a\0\n")
+    @test UInt8[] |> catcmd == Base.CmdOutput("")
+    @test (i^2 for i in 1:3) |> catcmd == Base.CmdOutput("1\n4\n9\n")
+    @test ("a", 'b', 3) |> catcmd == Base.CmdOutput("a\nb\n3\n")
+    @test 'x' |> catcmd == Base.CmdOutput("x\n")
+    @test 5 |> catcmd == Base.CmdOutput("5\n")
+    @test_throws MethodError nothing |> catcmd
+    @test_throws TaskFailedException (i < 2 ? i : error("element $i") for i in 1:3) |> catcmd
+    @test_throws TaskFailedException (i < 2 ? i : throw(Base.IOError("element", Base.UV_EPIPE))
+                                      for i in 1:3) |> catcmd
+
+    piped = sortcmd(`$printfcmd "b\na\n"`)
+    @test piped isa Base.AbstractCmd
+    @test collect(piped()) == ["a", "b"]
+    @test ["abcd", "abc", "def"] |> sortcmd .|> uppercase |> `$sortcmd -r` |> first == "DEF"
+
+    failing = pipeline(`$catcmd - _doesnt_exist__111_`, stderr=devnull)
+    @test_throws ProcessFailedException falsecmd()
+    @test_throws ProcessFailedException "x" |> failing
+    @test_throws ProcessFailedException ["x"] |> failing
+
+    # input larger than a pipe buffer, for commands that read none of it
+    big = [string(i) for i in 1:100_000]
+    @test isempty(big |> truecmd)
+    @test isempty(join(big, '\n') |> truecmd)
+    @test_throws ProcessFailedException big |> falsecmd
+    @test isempty(Iterators.countfrom() |> truecmd)
+    @test_throws ProcessFailedException Iterators.countfrom() |> falsecmd
+
+    @testset "lines of $(repr(text))" for (text, lines, whole) in (
+            ("", [], ""),
+            ("\n", [""], ""),
+            ("a", ["a"], "a"),
+            ("a\n", ["a"], "a"),
+            ("a\n\n", ["a", ""], "a"),
+            ("\na\nb", ["", "a", "b"], "\na\nb"),
+            ("a\r\nb\r\n\r\n", ["a", "b", ""], "a\r\nb"),
+            ("a\r", ["a\r"], "a\r"),
+            ("\xffa\n\xff", ["\xffa", "\xff"], "\xffa\n\xff"))
+        output = Base.CmdOutput(text)
+        @test collect(output) == lines
+        @test length(output) == length(lines)
+        @test isempty(output) == isempty(lines)
+        isempty(lines) || @test last(output) == last(lines)
+        @test String(output) == whole
+        @test sprint(print, output) == whole
+        @test "<$output>" == "<$whole>"
+        @test sprint(write, output) == text
+        @test sprint(show, MIME("text/plain"), output) == chomp(text)
+        @test repr(output) == "Base.CmdOutput($(repr(text)))"
+        @test eval(Meta.parse(repr(output))) == output
+    end
+    @test_throws ArgumentError last(Base.CmdOutput(""))
+end

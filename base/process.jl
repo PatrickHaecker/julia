@@ -333,6 +333,16 @@ function setup_stdio(stdio::FileRedirect, child_readable::Bool)
     return (io, true)
 end
 
+# Whether `ex` is the error of the last failed write into `pipe` because no reader is left.
+# Windows reports this as `EOF` (libuv/libuv#4562).
+function isepipe(pipe::PipeEndpoint, ex)
+    ex isa IOError && (ex.code == UV_EPIPE || ex.code == UV_EOF) || return false
+    iolock_begin()
+    found = ex === pipe.writeerror
+    iolock_end()
+    return found
+end
+
 # incrementally move data between an arbitrary IO and a system Pipe,
 # including copying the EOF (shutdown) when finished
 # TODO: probably more efficient (when valid) to use `stdio` directly as the
@@ -356,14 +366,7 @@ function setup_stdio(stdio::IO, child_readable::Bool)
             catch ex
                 # As with a file, the child may leave input unread. Its exit status reports failures.
                 # An equal `IOError` from the source is ignored too, as it has no identity.
-                # Windows reports writing into a pipe without readers as `EOF` (libuv/libuv#4562).
-                ignore = false
-                if ex isa IOError && (ex.code == UV_EPIPE || ex.code == UV_EOF)
-                    iolock_begin()
-                    ignore = ex === parent.writeerror
-                    iolock_end()
-                end
-                if !ignore
+                if !isepipe(parent, ex)
                     @warn "Process I/O error" exception=(ex, catch_backtrace())
                     rethrow()
                 end
@@ -550,6 +553,187 @@ Run `command` and return the resulting output as a `String`.
 """
 read(cmd::AbstractCmd, ::Type{String}; cancel::CancelTokenArg=DEFAULT_CANCEL) =
     String(read(cmd; cancel))::String
+
+"""
+    Base.CmdOutput(text::AbstractString)
+
+Represent the standard output `text` of a command, the result of calling a command.
+
+Iterating over it yields the lines of `text` as `AbstractString`s, split as by
+[`readlines`](@ref): a line ends with `"\\n"` or `"\\r\\n"`, and a final newline adds no empty
+line. So `"a\\n\\nb\\n"` has the lines `"a"`, `""` and `"b"`, and `"\\n"` has one empty line.
+Like the characters of a `String`, the lines are found by iterating, so [`length`](@ref)
+takes time proportional to the length of `text`, and there is no indexing.
+Use [`collect`](@ref) to get a vector of lines.
+
+[`String`](@ref) returns `text` without its trailing newlines, as command substitution in a
+shell does. [`print`](@ref) writes the same text, so string interpolation inserts the output
+as a shell would. [`write`](@ref) writes `text` unchanged, and so does passing the output to
+another command. The REPL shows `text` as a terminal would.
+
+# Examples
+```jldoctest
+julia> output = Base.CmdOutput("b\\na\\n\\n");
+
+julia> collect(output) == ["b", "a", ""]
+true
+
+julia> String(output)
+"b\\na"
+
+julia> "<\$output>"
+"<b\\na>"
+```
+
+!!! compat "Julia 1.15"
+    This type requires at least Julia 1.15.
+"""
+struct CmdOutput
+    text::String
+    CmdOutput(text::AbstractString) = new(String(text))
+end
+
+eltype(::Type{CmdOutput}) = SubString{String}
+IteratorSize(::Type{CmdOutput}) = SizeUnknown()
+isempty(output::CmdOutput) = isempty(output.text)
+
+function iterate(output::CmdOutput, start::Int=1)
+    text = output.text
+    start > ncodeunits(text) && return nothing
+    newline = findnext(==(UInt8('\n')), codeunits(text), start)
+    if isnothing(newline)
+        return raw_substring(text, start, ncodeunits(text) - start + 1), ncodeunits(text) + 1
+    end
+    stop = newline - 1
+    stop >= start && codeunit(text, stop) == UInt8('\r') && (stop -= 1)
+    return raw_substring(text, start, stop - start + 1), newline + 1
+end
+
+function length(output::CmdOutput)
+    text = output.text
+    isempty(text) && return 0
+    unterminated = codeunit(text, ncodeunits(text)) != UInt8('\n')
+    return count(==(UInt8('\n')), codeunits(text)) + unterminated
+end
+
+function last(output::CmdOutput)
+    text = output.text
+    isempty(text) && throw(ArgumentError("collection must be non-empty"))
+    stop = ncodeunits(text)
+    if codeunit(text, stop) == UInt8('\n')
+        stop -= 1
+        stop > 0 && codeunit(text, stop) == UInt8('\r') && (stop -= 1)
+    end
+    newline = findprev(==(UInt8('\n')), codeunits(text), stop)
+    start = isnothing(newline) ? 1 : newline + 1
+    return raw_substring(text, start, stop - start + 1)
+end
+
+function strip_trailing_newlines(text::String)
+    stop = ncodeunits(text)
+    while stop > 0 && codeunit(text, stop) == UInt8('\n')
+        stop -= 1
+        stop > 0 && codeunit(text, stop) == UInt8('\r') && (stop -= 1)
+    end
+    return raw_substring(text, 1, stop)
+end
+
+function String(output::CmdOutput)
+    stripped = strip_trailing_newlines(output.text)
+    return ncodeunits(stripped) == ncodeunits(output.text) ? output.text : String(stripped)
+end
+
+print(io::IO, output::CmdOutput) = print(io, strip_trailing_newlines(output.text))
+write(io::IO, output::CmdOutput) = write(io, output.text)
+
+function show(io::IO, output::CmdOutput)
+    show(io, CmdOutput)
+    print(io, '(')
+    show(io, output.text)
+    print(io, ')')
+end
+
+# The REPL adds the final newline itself.
+show(io::IO, ::MIME"text/plain", output::CmdOutput) = (write(io, chomp(output.text)); nothing)
+
+"""
+    (command::AbstractCmd)()
+    (command::AbstractCmd)(input)
+    (command::AbstractCmd)(source::AbstractCmd)
+
+Run `command` on `input` and return its output, or connect `source` to `command`.
+
+| Call                | Standard input                  | Result                                    |
+|:--------------------|:--------------------------------|:------------------------------------------|
+| `command()`         | none                            | [`Base.CmdOutput`](@ref)                  |
+| `command(string)`   | `string`                        | `Base.CmdOutput`                          |
+| `command(output)`   | the text of `output`, unchanged | `Base.CmdOutput`                          |
+| `command(bytes)`    | `bytes`, unchanged              | `Base.CmdOutput`                          |
+| `command(iterable)` | each element, then a newline    | `Base.CmdOutput`                          |
+| `command(source)`   | the output of `source`          | `pipeline(source, command)`, not yet run  |
+
+Here `bytes` is an `AbstractVector{UInt8}`, and `iterable` is any other iterable, such as a
+vector or a generator. Its elements are written while the command runs, so a command that
+reads only part of its input, as ``Iterators.countfrom() |> `head -n3` `` does, also works with
+an endless iterator.
+
+Like [`read`](@ref), throw a [`ProcessFailedException`](@ref) if a process fails.
+A command that stops reading its standard input early, as `head` does, is not a failure,
+and the rest of the input is discarded.
+With `|>`, commands and Julia functions chain from left to right, so
+``["b", "a"] |> `sort` |> first`` is `"a"`.
+
+# Examples
+```julia-repl
+julia> "abc" |> `tr a-z A-Z`
+ABC
+
+julia> ["abcd", "abc", "def"] |> `grep abc` .|> uppercase |> `sort`
+ABC
+ABCD
+```
+
+!!! compat "Julia 1.15"
+    Calling a command requires at least Julia 1.15.
+"""
+(cmd::AbstractCmd)() = call_command(cmd, devnull)
+(cmd::AbstractCmd)(input) = call_command(cmd, input)
+(cmd::AbstractCmd)(source::AbstractCmd) = pipeline(source, cmd)
+
+# Run `cmd` on `input` and return its output.
+call_command(cmd::AbstractCmd, ::DevNull) = collect_output(open(cmd, "r", devnull))
+call_command(cmd::AbstractCmd, input::AbstractString) =
+    collect_output(open(cmd, "r", IOBuffer(String(input))))
+call_command(cmd::AbstractCmd, input::CmdOutput) = call_command(cmd, input.text)
+call_command(cmd::AbstractCmd, input::AbstractVector{UInt8}) =
+    collect_output(open(cmd, "r", IOBuffer(input)))
+function call_command(cmd::AbstractCmd, input)
+    started = iterate(input)
+    procs = open(cmd, "r+")
+    writer = @async try
+        buf = IOBuffer()
+        next = started
+        while !isnothing(next)
+            println(buf, next[1])
+            position(buf) >= SZ_UNBUFFERED_IO && write(procs.in, take!(buf))
+            next = iterate(input, next[2])
+        end
+        write(procs.in, take!(buf))
+    catch ex
+        # The command may leave input unread. Its exit status reports failures.
+        isepipe(procs.in, ex) || rethrow()
+    finally
+        close(procs.in)
+    end
+    return collect_output(procs, writer)
+end
+
+function collect_output(procs::Union{Process, ProcessChain}, writer::Union{Task, Nothing}=nothing)
+    text = read(procs.out, String)
+    isnothing(writer) || wait(writer)
+    success(procs) || pipeline_error(procs)
+    return CmdOutput(text)
+end
 
 """
     run(command, args...; wait::Bool = true)

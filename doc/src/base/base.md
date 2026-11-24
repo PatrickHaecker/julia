@@ -383,6 +383,7 @@ Base.ignorestatus
 Base.detach
 Base.Cmd
 Core.@cmd
+Base.CmdOutput
 Base.setenv
 Base.addenv
 Base.withenv

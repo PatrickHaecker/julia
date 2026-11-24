@@ -117,6 +117,9 @@ New library features
 * `pipeline(cmd; stdout=x, stderr=x)`, with the same object or path string for both, now opens `x`
   once and shares it between both streams, as in ``` `cmd >x 2>&1` ```. Before, the streams
   could overwrite each other's output, and a not-yet-open `PipeEndpoint` received only one of them.
+* Commands can be called like functions, so external programs and Julia functions chain with
+  `|>`, as in ``["b", "a"] |> `sort` |> first``. The argument becomes the command's input, and
+  the output is returned as a `Base.CmdOutput`, which iterates over its lines ([#20401]).
 * `Base.enumerate(itr; from=1)` now accepts an optional starting point `from` for the enumeration.
 
 * In a command literal, a redirection to `/dev/null` now means `devnull` on every system,

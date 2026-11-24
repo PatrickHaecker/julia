@@ -130,6 +130,7 @@ public
     @nospecializeinfer,
 
 # External processes
+    CmdOutput,
     shell_escape,
     shell_split,
     shell_escape_posixly,

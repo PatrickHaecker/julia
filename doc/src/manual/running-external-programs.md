@@ -382,6 +382,44 @@ reading the output with [`read`](@ref), that is the pipe: ``` read(`do_work 2>&1
 captures both streams, and ``` `do_work >&2` ``` sends the output of `do_work` to its
 standard error.
 
+### Calling Commands
+
+A command can be called like a function. The argument becomes the input of the command, and the
+result is a [`Base.CmdOutput`](@ref), which the REPL shows as a terminal would:
+
+```jldoctest
+julia> "hello" |> `tr a-z A-Z`
+HELLO
+
+julia> ["world", "hello"] |> `sort`
+hello
+world
+```
+
+Iterating over the output yields its lines. [`String`](@ref) returns the whole text without
+its trailing newlines, and string interpolation inserts the same text, as in a shell:
+
+```jldoctest
+julia> collect(`echo hello world`()) == ["hello world"]
+true
+
+julia> String(`echo hello world`())
+"hello world"
+
+julia> "<$(`echo hello world`())>"
+"<hello world>"
+```
+
+Calling a command on another command connects them as [`pipeline`](@ref) does, without running
+anything. With `|>`, commands and Julia functions chain from left to right:
+
+```jldoctest
+julia> ["abc", "abcd", "def"] |> `grep abc` .|> uppercase |> `sort -r` |> first
+"ABCD"
+```
+
+As with [`read`](@ref), a [`ProcessFailedException`](@ref) is thrown if a process fails.
+
 ### Avoiding Deadlock in Pipelines
 
 When reading and writing to both ends of a pipeline from a single process, it is important to
