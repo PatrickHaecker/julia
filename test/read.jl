@@ -817,6 +817,19 @@ Base.readline(s::ReadLineIO; keep::Bool=false) = readline(s.b; keep)
     @test collect(eachline(ReadLineIO(IOBuffer("ab\ncd")))) == ["ab", "cd"]
 end
 
+@testset "eachline with delim" begin
+    @test collect(eachline(IOBuffer("a\0\0b\r\0c"); delim='\0')) == ["a", "", "b\r", "c"]
+    @test collect(eachline(IOBuffer("a\0b\0"); delim='\0', keep=true)) == ["a\0", "b\0"]
+    @test collect(eachline(IOBuffer("a\nb\0"); delim='\0')) == ["a\nb"]
+    @test readlines(IOBuffer("a;b;"); delim=';') == ["a", "b"]
+    @test_throws ArgumentError eachline(IOBuffer(); delim='ä')
+    for keep in (false, true), text in ("a\0\0b\r\0c", "x\0", "", "\0", ('y'^5000 * '\0')^3)
+        lines = collect(eachline(IOBuffer(text); delim='\0', keep))
+        @test reverse!(collect(Iterators.reverse(eachline(IOBuffer(text); delim='\0', keep)))) == lines
+        isempty(lines) || @test last(eachline(IOBuffer(text); delim='\0', keep)) == last(lines)
+    end
+end
+
 # more tests for reverse(eachline)
 @testset "reverse(eachline)" begin
     lines = vcat(repr.(1:4), ' '^50000 .* repr.(5:10), repr.(11:10^5))

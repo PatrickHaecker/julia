@@ -405,14 +405,15 @@ spawn_opts_swallow(in::Redirectable=devnull, out::Redirectable=devnull, err::Red
 spawn_opts_inherit(in::Redirectable=RawFD(0), out::Redirectable=RawFD(1), err::Redirectable=RawFD(2), extra::Redirectable...) =
     Redirectable[in, out, err, extra...]
 
-function eachline(cmd::AbstractCmd; keep::Bool=false, cancel::CancelTokenArg=DEFAULT_CANCEL)
+function eachline(cmd::AbstractCmd; keep::Bool=false, cancel::CancelTokenArg=DEFAULT_CANCEL,
+                  delim::AbstractChar='\n')
     tok = resolve_cancel_token(cancel)
     @cancel_check tok
     out = PipeEndpoint()
     processes = _spawn(cmd, Redirectable[devnull, out, stderr], tok)
     # if the user consumes all the data, also check process exit status for success
     ondone = () -> (success(processes; cancel=tok) || pipeline_error(processes); nothing)
-    return EachLine(out; keep, ondone, cancel=tok)::EachLine
+    return EachLine(out; keep, ondone, cancel=tok, delim)::EachLine
 end
 
 """

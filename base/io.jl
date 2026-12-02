@@ -780,13 +780,14 @@ function copyline(out::IO, s::IO; keep::Bool=false, cancel::CancelTokenArg=DEFAU
 end
 
 """
-    readlines(io::IO=stdin; keep::Bool=false)
-    readlines(filename::AbstractString; keep::Bool=false)
+    readlines(io::IO=stdin; keep::Bool=false, delim::AbstractChar='\\n')
+    readlines(filename::AbstractString; keep::Bool=false, delim::AbstractChar='\\n')
 
 Read all lines of an I/O stream or a file as a vector of strings. Behavior is
 equivalent to saving the result of reading [`readline`](@ref) repeatedly with the same
 arguments and saving the resulting lines as a vector of strings.  See also
-[`eachline`](@ref) to iterate over the lines without reading them all at once.
+[`eachline`](@ref) to iterate over the lines without reading them all at once, and for the
+meaning of `delim`.
 
 # Examples
 ```jldoctest
@@ -804,6 +805,9 @@ julia> readlines("my_file.txt", keep=true)
 
 julia> rm("my_file.txt")
 ```
+
+!!! compat "Julia 1.15"
+    The `delim` keyword requires at least Julia 1.15.
 """
 function readlines(filename::AbstractString; kw...)
     open(filename) do f
@@ -1352,14 +1356,18 @@ struct EachLine{IOT <: IO}
     ondone::Function
     keep::Bool
     cancel::CancelTokenArg
-    EachLine(stream::IO=stdin; ondone::Function=()->nothing, keep::Bool=false,
-             cancel::CancelTokenArg=DEFAULT_CANCEL) =
-        new{typeof(stream)}(stream, ondone, keep, cancel)
+    delim::Char
+    function EachLine(stream::IO=stdin; ondone::Function=()->nothing, keep::Bool=false,
+                      cancel::CancelTokenArg=DEFAULT_CANCEL, delim::AbstractChar='\n')
+        isascii(delim) ||
+            throw(ArgumentError("delim must be an ASCII character, not $(repr(delim))"))
+        return new{typeof(stream)}(stream, ondone, keep, cancel, delim)
+    end
 end
 
 """
-    eachline(io::IO=stdin; keep::Bool=false)
-    eachline(filename::AbstractString; keep::Bool=false)
+    eachline(io::IO=stdin; keep::Bool=false, delim::AbstractChar='\\n')
+    eachline(filename::AbstractString; keep::Bool=false, delim::AbstractChar='\\n')
 
 Create an iterable `EachLine` object that will yield each line from an I/O stream
 or a file. Iteration calls [`readline`](@ref) on the stream argument repeatedly with
@@ -1367,6 +1375,10 @@ or a file. Iteration calls [`readline`](@ref) on the stream argument repeatedly 
 retained. When called with a file name, the file is opened once at the beginning of
 iteration and closed at the end. If iteration is interrupted, the file will be
 closed when the `EachLine` object is garbage collected.
+
+Lines end with the ASCII character `delim`. For another `delim` than `'\\n'`, iteration calls
+[`readuntil`](@ref) instead, which leaves a `'\\r'` before `delim` in the line, so
+`eachline(IOBuffer("a\\r\\0b"); delim='\\0')` yields `"a\\r"` and `"b"`.
 
 To iterate over each line of a `String`, `eachline(IOBuffer(str))` can be used.
 
@@ -1389,14 +1401,19 @@ julia> rm("my_file.txt");
 
 !!! compat "Julia 1.8"
        Julia 1.8 is required to use `Iterators.reverse` or `last` with `eachline` iterators.
+
+!!! compat "Julia 1.15"
+    The `delim` keyword requires at least Julia 1.15.
 """
-function eachline(stream::IO=stdin; keep::Bool=false, cancel::CancelTokenArg=DEFAULT_CANCEL)
-    EachLine(stream; keep, cancel)::EachLine
+function eachline(stream::IO=stdin; keep::Bool=false, cancel::CancelTokenArg=DEFAULT_CANCEL,
+                  delim::AbstractChar='\n')
+    EachLine(stream; keep, cancel, delim)::EachLine
 end
 
-function eachline(filename::AbstractString; keep::Bool=false, cancel::CancelTokenArg=DEFAULT_CANCEL)
+function eachline(filename::AbstractString; keep::Bool=false, cancel::CancelTokenArg=DEFAULT_CANCEL,
+                  delim::AbstractChar='\n')
     s = open(filename)
-    EachLine(s; ondone=()->close(s), keep, cancel)::EachLine
+    EachLine(s; ondone=()->close(s), keep, cancel, delim)::EachLine
 end
 
 function iterate(itr::EachLine, state=nothing)
@@ -1404,8 +1421,14 @@ function iterate(itr::EachLine, state=nothing)
     cancel = itr.cancel
     check_cancel_arg(cancel)
     eof(itr.stream) && return (itr.ondone(); nothing)
-    line = cancel === DEFAULT_CANCEL ? readline(itr.stream; keep=itr.keep) :
-                                       readline(itr.stream; keep=itr.keep, cancel)
+    line = if itr.delim != '\n'
+        cancel === DEFAULT_CANCEL ? readuntil(itr.stream, itr.delim; keep=itr.keep) :
+                                    readuntil(itr.stream, itr.delim; keep=itr.keep, cancel)
+    elseif cancel === DEFAULT_CANCEL
+        readline(itr.stream; keep=itr.keep)
+    else
+        readline(itr.stream; keep=itr.keep, cancel)
+    end
     (line, nothing)
 end
 
@@ -1418,6 +1441,7 @@ isdone(itr::EachLine, state...) = eof(itr.stream)
 # Reverse-order iteration for the EachLine iterator for seekable streams,
 # which works by reading the stream from the end in 4kiB chunks.
 function iterate(r::Iterators.Reverse{<:EachLine})
+    delim = UInt8(r.itr.delim)
     p0 = position(r.itr.stream)
     seekend(r.itr.stream) # may throw if io is non-seekable
     p = position(r.itr.stream)
@@ -1429,21 +1453,22 @@ function iterate(r::Iterators.Reverse{<:EachLine})
         p -= length(chunk)
         readbytes!(seek(r.itr.stream, p), chunk)
         pushfirst!(chunks, chunk)
-        inewline = something(findlast(==(UInt8('\n')), chunk), 0)
+        inewline = something(findlast(==(delim), chunk), 0)
         if length(chunks) == 1 && inewline == length(chunks[1])
             # found newline at end of file … keep looking
             jnewline = inewline
-            inewline = something(findprev(==(UInt8('\n')), chunk, inewline-1), 0)
+            inewline = something(findprev(==(delim), chunk, inewline-1), 0)
         end
     end
     return iterate(r, (; p0, p, chunks, ichunk=1, inewline, jchunk=length(chunks), jnewline = jnewline == 0 && !isempty(chunks) ? length(chunks[end]) : jnewline))
 end
 function iterate(r::Iterators.Reverse{<:EachLine}, state)
+    delim = UInt8(r.itr.delim)
     function _stripnewline(keep, pos, data)
-        # strip \n or \r\n from data[pos] by decrementing pos
-        if !keep && pos > 0 && data[pos] == UInt8('\n')
+        # strip delim (or \r\n for a newline) from data[pos] by decrementing pos
+        if !keep && pos > 0 && data[pos] == delim
             pos -= 1
-            pos -= pos > 0 && data[pos] == UInt8('\r')
+            delim == UInt8('\n') && (pos -= pos > 0 && data[pos] == UInt8('\r'))
         end
         return pos
     end
@@ -1496,7 +1521,7 @@ function iterate(r::Iterators.Reverse{<:EachLine}, state)
         jchunk = ichunk
         jnewline = inewline
         while true
-            inewline = something(findprev(==(UInt8('\n')), chunks[ichunk], inewline-1), 0)
+            inewline = something(findprev(==(delim), chunks[ichunk], inewline-1), 0)
             inewline > 0 && break
             ichunk = mod1(ichunk - 1, length(chunks))
             ichunk == jchunk && break # found nothing — may need to read more chunks
@@ -1511,7 +1536,7 @@ function iterate(r::Iterators.Reverse{<:EachLine}, state)
                     p -= length(chunk)
                     readbytes!(seek(r.itr.stream, p), chunk)
                     insert!(chunks, ichunk, chunk)
-                    inewline = something(findlast(==(UInt8('\n')), chunk), 0)
+                    inewline = something(findlast(==(delim), chunk), 0)
                     (p == p0 || inewline > 0) && break
                 end
             else # first line starts at beginning of stream (p0)

@@ -124,6 +124,8 @@ New library features
   lines instead of newlines, as with `find -print0` and `xargs -0` ([#20401]).
 * The new function `okstatus` marks the input of a called command so that further exit codes
   count as success, such as exit code 1 of `grep`, which means that no line matched ([#20401]).
+* `eachline` and `readlines` accept a `delim` keyword argument for lines that end with another
+  ASCII character than a newline, such as NUL.
 * `Base.enumerate(itr; from=1)` now accepts an optional starting point `from` for the enumeration.
 
 * In a command literal, a redirection to `/dev/null` now means `devnull` on every system,
