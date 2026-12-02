@@ -555,7 +555,8 @@ read(cmd::AbstractCmd, ::Type{String}; cancel::CancelTokenArg=DEFAULT_CANCEL) =
     String(read(cmd; cancel))::String
 
 """
-    Base.CmdOutput(text::AbstractString, separator::AbstractChar = '\\n')
+    Base.CmdOutput(text::AbstractString, separator::AbstractChar = '\\n';
+                   exitcode::Integer = 0, termsignal::Integer = 0)
 
 Represent the standard output `text` of a command, the result of calling a command.
 
@@ -574,6 +575,11 @@ shell does with newlines. [`print`](@ref) writes the same text, so string interp
 inserts the output as a shell would. [`write`](@ref) writes `text` unchanged, and so does
 passing the output to another command. The REPL shows each line on a line of its own, which
 for newline-separated output is `text` as a terminal shows it.
+
+The fields `exitcode` and `termsignal` hold the exit code of the last process of the command
+and the signal that ended it, or 0, as the fields of the same names of a process do.
+[`success`](@ref) tells whether both are 0. Only a command called with [`okstatus`](@ref) or
+marked with [`ignorestatus`](@ref) can return an output for which they are not.
 
 # Examples
 ```jldoctest
@@ -598,16 +604,20 @@ true
 struct CmdOutput
     text::String
     separator::Char
-    function CmdOutput(text::AbstractString, separator::AbstractChar='\n')
+    exitcode::Int
+    termsignal::Int32
+    function CmdOutput(text::AbstractString, separator::AbstractChar='\n';
+                       exitcode::Integer=0, termsignal::Integer=0)
         isascii(separator) ||
             throw(ArgumentError("separator must be an ASCII character, not $(repr(separator))"))
-        return new(String(text), separator)
+        return new(String(text), separator, exitcode, termsignal)
     end
 end
 
 eltype(::Type{CmdOutput}) = SubString{String}
 IteratorSize(::Type{CmdOutput}) = SizeUnknown()
 isempty(output::CmdOutput) = isempty(output.text)
+success(output::CmdOutput) = output.exitcode == 0 && output.termsignal == 0
 
 # The last index of the line that ends with the separator `sep` at index `i` of `text`.
 function line_stop(text::String, i::Int, sep::UInt8)
@@ -670,6 +680,8 @@ function show(io::IO, output::CmdOutput)
     print(io, '(')
     show(io, output.text)
     output.separator == '\n' || (print(io, ", "); show(io, output.separator))
+    output.exitcode == 0 || print(io, ", exitcode=", output.exitcode)
+    output.termsignal == 0 || print(io, ", termsignal=", output.termsignal)
     print(io, ')')
 end
 
@@ -697,7 +709,8 @@ vector or a generator. Its elements are written while the command runs, so a com
 reads only part of its input, as ``Iterators.countfrom() |> `head -n3` `` does, also works with
 an endless iterator. With [`nul`](@ref), NUL characters take the place of newlines.
 
-Like [`read`](@ref), throw a [`ProcessFailedException`](@ref) if a process fails.
+Like [`read`](@ref), throw a [`ProcessFailedException`](@ref) if a process fails, unless
+[`okstatus`](@ref) accepts its exit code.
 A command that stops reading its standard input early, as `head` does, is not a failure,
 and the rest of the input is discarded.
 With `|>`, commands and Julia functions chain from left to right, so
@@ -716,22 +729,23 @@ ABCD
 !!! compat "Julia 1.15"
     Calling a command requires at least Julia 1.15.
 """
-(cmd::AbstractCmd)() = call_command(cmd, devnull, '\n')
-(cmd::AbstractCmd)(input) = call_command(cmd, input, '\n')
+(cmd::AbstractCmd)() = call_command(cmd, devnull, '\n', nothing)
+(cmd::AbstractCmd)(input) = call_command(cmd, input, '\n', nothing)
 (cmd::AbstractCmd)(source::AbstractCmd) = pipeline(source, cmd)
 
-# Run `cmd` on `input` and split its output into lines that end with `separator`.
-call_command(cmd::AbstractCmd, ::DevNull, separator::Char) =
-    collect_output(open(cmd, "r", devnull), separator)
-call_command(cmd::AbstractCmd, input::AbstractString, separator::Char) =
-    collect_output(open(cmd, "r", IOBuffer(String(input))), separator)
-call_command(cmd::AbstractCmd, input::CmdOutput, separator::Char) =
-    call_command(cmd, input.text, separator)
-call_command(cmd::AbstractCmd, input::AbstractVector{UInt8}, separator::Char) =
-    collect_output(open(cmd, "r", IOBuffer(input)), separator)
-call_command(cmd::AbstractCmd, source::AbstractCmd, separator::Char) =
-    call_command(pipeline(source, cmd), devnull, separator)
-function call_command(cmd::AbstractCmd, input, separator::Char)
+# Run `cmd` on `input`, accept the exit codes `codes` for its last process (or only 0 if
+# `codes` is `nothing`), and split its output into lines that end with `separator`.
+call_command(cmd::AbstractCmd, ::DevNull, separator::Char, codes) =
+    collect_output(open(cmd, "r", devnull), separator, codes)
+call_command(cmd::AbstractCmd, input::AbstractString, separator::Char, codes) =
+    collect_output(open(cmd, "r", IOBuffer(String(input))), separator, codes)
+call_command(cmd::AbstractCmd, input::CmdOutput, separator::Char, codes) =
+    call_command(cmd, input.text, separator, codes)
+call_command(cmd::AbstractCmd, input::AbstractVector{UInt8}, separator::Char, codes) =
+    collect_output(open(cmd, "r", IOBuffer(input)), separator, codes)
+call_command(cmd::AbstractCmd, source::AbstractCmd, separator::Char, codes) =
+    call_command(pipeline(source, cmd), devnull, separator, codes)
+function call_command(cmd::AbstractCmd, input, separator::Char, codes)
     started = iterate(input)
     procs = open(cmd, "r+")
     writer = @async try
@@ -750,21 +764,33 @@ function call_command(cmd::AbstractCmd, input, separator::Char)
     finally
         close(procs.in)
     end
-    return collect_output(procs, separator, writer)
+    return collect_output(procs, separator, codes, writer)
 end
 
-function collect_output(procs::Union{Process, ProcessChain}, separator::Char,
+function collect_output(procs::Union{Process, ProcessChain}, separator::Char, codes,
                         writer::Union{Task, Nothing}=nothing)
     text = read(procs.out, String)
     isnothing(writer) || wait(writer)
-    success(procs) || pipeline_error(procs)
-    return CmdOutput(text, separator)
+    final = procs isa Process ? procs : last(procs.processes)
+    if isnothing(codes)
+        success(procs) || pipeline_error(procs)
+    else
+        wait(procs)
+        failed = filter(procs isa Process ? [procs] : procs.processes) do p
+            accepted = p === final ? p.exitcode in codes : p.exitcode == 0
+            return !(p.cmd.ignorestatus || p.termsignal == 0 && accepted)
+        end
+        isempty(failed) || throw(ProcessFailedException(failed))
+    end
+    return CmdOutput(text, separator; exitcode=final.exitcode, termsignal=final.termsignal)
 end
 
-# An input marked for the next command, with the character that ends each of its lines.
-struct MarkedInput{T}
+# An input marked for the next command, with the character that ends each of its lines and
+# the exit codes accepted for the command's last process (or `nothing` for only 0).
+struct MarkedInput{T, C}
     input::T
     separator::Char
+    codes::C
 end
 
 """
@@ -793,12 +819,53 @@ julia> ["a b", "c"] |> nul |> `xargs -0 printf '[%s]'`
 !!! compat "Julia 1.15"
     This function requires at least Julia 1.15.
 """
-nul(input) = MarkedInput(input, '\0')
-nul(input::MarkedInput) = MarkedInput(input.input, '\0')
+nul(input) = MarkedInput(input, '\0', nothing)
+nul(input::MarkedInput) = MarkedInput(input.input, '\0', input.codes)
 nul(::typeof(nul)) = nul(devnull)
 
-(cmd::AbstractCmd)(input::MarkedInput) = call_command(cmd, input.input, input.separator)
-(cmd::AbstractCmd)(::typeof(nul)) = cmd(nul(devnull))
+# The marker returned by `okstatus(codes)`.
+struct OkStatus{C}
+    codes::C
+end
+
+"""
+    okstatus(codes)(input)
+    okstatus(codes)
+
+Mark `input` for the next command, so that its last process may exit with any code in `codes`.
+
+`codes` is the complete set of accepted exit codes, checked with `in`. For example, `grep`
+exits with code 1 if no line matches, so `okstatus(0:1)` accepts both outcomes, while
+`okstatus(1)` requires that no line matches. The other processes of a pipeline must still exit
+with code 0, and a process ended by a signal still fails. The exit code is stored in the
+returned [`Base.CmdOutput`](@ref), and [`success`](@ref) tells whether it is 0. On its own,
+`okstatus(codes)` stands for no input. Like [`nul`](@ref), with which it combines, the marker
+applies to the next command only.
+
+# Examples
+```jldoctest
+julia> output = ["a", "b"] |> okstatus(0:1) |> `grep c`;
+
+julia> success(output), output.exitcode, isempty(output)
+(false, 1, true)
+
+julia> ["a", "b"] |> okstatus(0:1) |> `grep a`
+a
+```
+
+!!! compat "Julia 1.15"
+    This function requires at least Julia 1.15.
+"""
+okstatus(codes) = OkStatus(codes)
+
+(marker::OkStatus)(input) = MarkedInput(input, '\n', marker.codes)
+(marker::OkStatus)(input::MarkedInput) = MarkedInput(input.input, input.separator, marker.codes)
+(marker::OkStatus)(other::Union{OkStatus, typeof(nul)}) = marker(other(devnull))
+nul(marker::OkStatus) = nul(marker(devnull))
+
+(cmd::AbstractCmd)(input::MarkedInput) =
+    call_command(cmd, input.input, input.separator, input.codes)
+(cmd::AbstractCmd)(marker::Union{OkStatus, typeof(nul)}) = cmd(marker(devnull))
 
 """
     run(command, args...; wait::Bool = true)

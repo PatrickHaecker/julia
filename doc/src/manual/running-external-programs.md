@@ -429,6 +429,17 @@ julia> ["a b", "c"] |> nul |> `xargs -0 printf '[%s]'`
 [a b][c]
 ```
 
+Some commands use exit codes other than 0 for outcomes that are not failures: `grep`, for
+example, exits with 1 if no line matches. [`okstatus`](@ref) lists the exit codes to accept for
+the next command, and [`success`](@ref) tells whether the exit code was 0:
+
+```jldoctest
+julia> output = ["a", "b"] |> okstatus(0:1) |> `grep c`;
+
+julia> success(output), isempty(output)
+(false, true)
+```
+
 ### Avoiding Deadlock in Pipelines
 
 When reading and writing to both ends of a pipeline from a single process, it is important to

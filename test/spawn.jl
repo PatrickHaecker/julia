@@ -2002,6 +2002,43 @@ end
         @test_throws ArgumentError Base.CmdOutput("", 'ä')
     end
 
+    @testset "okstatus" begin
+        @test success(truecmd())
+        @test okstatus(0:1) |> falsecmd == Base.CmdOutput("", exitcode=1)
+        @test !success(okstatus(0:1) |> falsecmd)
+        @test (okstatus(0:1) |> falsecmd).exitcode == 1
+        for codes in (1, (0, 1), [1], Set(1), 1:3)
+            @test (okstatus(codes) |> falsecmd).exitcode == 1
+        end
+        @test_throws ProcessFailedException okstatus(1) |> truecmd
+        @test_throws ProcessFailedException okstatus(2:3) |> falsecmd
+        @test ["x"] |> okstatus(0:1) |> falsecmd == Base.CmdOutput("", exitcode=1)
+        @test "x" |> okstatus(0:1) |> catcmd == Base.CmdOutput("x")
+        # combined with `nul`, in either order and on its own
+        @test ["a"] |> nul |> okstatus(0:1) |> catcmd == Base.CmdOutput("a\0", '\0')
+        @test ["a"] |> okstatus(0:1) |> nul |> catcmd == Base.CmdOutput("a\0", '\0')
+        @test okstatus(0:1) |> nul |> falsecmd == Base.CmdOutput("", '\0', exitcode=1)
+        @test nul |> okstatus(0:1) |> falsecmd == Base.CmdOutput("", '\0', exitcode=1)
+        # the later marker decides
+        @test (okstatus(1) |> okstatus(0) |> truecmd).exitcode == 0
+        @test_throws ProcessFailedException okstatus(0) |> okstatus(1) |> truecmd
+        # only the last process of a pipeline may exit with another code
+        @test okstatus(0:1)(catcmd) |> falsecmd == Base.CmdOutput("", exitcode=1)
+        @test_throws ProcessFailedException okstatus(0:1)(falsecmd) |> catcmd
+        # the marker applies to the next command only
+        @test_throws ProcessFailedException (okstatus(0:1) |> falsecmd) |> falsecmd
+        @test (ignorestatus(falsecmd)()).exitcode == 1
+        if !Sys.iswindows()
+            killed = ignorestatus(`$shcmd -c 'kill -9 $$'`)()
+            @test killed.termsignal == 9
+            @test !success(killed)
+            @test repr(killed) == "Base.CmdOutput(\"\", termsignal=9)"
+        end
+        @test repr(Base.CmdOutput("", exitcode=1)) == "Base.CmdOutput(\"\", exitcode=1)"
+        @test repr(Base.CmdOutput("a\0", '\0', exitcode=2)) ==
+            "Base.CmdOutput(\"a\\0\", '\\0', exitcode=2)"
+    end
+
     @testset "lines of $(repr(text)), $(repr(separator))" for (text, separator, lines, whole) in (
             ("", '\n', [], ""),
             ("\n", '\n', [""], ""),

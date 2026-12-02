@@ -385,6 +385,7 @@ Base.Cmd
 Core.@cmd
 Base.CmdOutput
 Base.nul
+Base.okstatus
 Base.setenv
 Base.addenv
 Base.withenv

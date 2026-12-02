@@ -1037,6 +1037,7 @@ export
     ignorestatus,
     kill,
     nul,
+    okstatus,
     process_exited,
     process_running,
     run,

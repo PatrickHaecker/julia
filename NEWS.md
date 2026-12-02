@@ -122,6 +122,8 @@ New library features
   the output is returned as a `Base.CmdOutput`, which iterates over its lines ([#20401]).
 * The new function `nul` marks the input of a called command so that NUL characters separate
   lines instead of newlines, as with `find -print0` and `xargs -0` ([#20401]).
+* The new function `okstatus` marks the input of a called command so that further exit codes
+  count as success, such as exit code 1 of `grep`, which means that no line matched ([#20401]).
 * `Base.enumerate(itr; from=1)` now accepts an optional starting point `from` for the enumeration.
 
 * In a command literal, a redirection to `/dev/null` now means `devnull` on every system,
