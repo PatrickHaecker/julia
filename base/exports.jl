@@ -1046,6 +1046,7 @@ export
     setcpuaffinity,
     setuid,
     setgid,
+    stream,
     success,
     withenv,
 

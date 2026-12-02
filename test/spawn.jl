@@ -2039,6 +2039,39 @@ end
             "Base.CmdOutput(\"a\\0\", '\\0', exitcode=2)"
     end
 
+    @testset "stream" begin
+        lines = stream |> `$printfcmd "a\nb\n"`
+        @test lines isa Base.CmdLines
+        @test collect(lines) == ["a", "b"]
+        @test collect(["x", "y"] |> stream |> catcmd) == ["x", "y"]
+        @test collect(stream(1:3) |> catcmd) == ["1", "2", "3"]
+        @test collect(stream("a\r\nb") |> catcmd) == ["a", "b"]
+        @test collect(stream(codeunits("a\nb\n")) |> catcmd) == ["a", "b"]
+        @test collect(stream(Base.CmdOutput("a\nb")) |> catcmd) == ["a", "b"]
+        @test isempty(collect(stream |> truecmd))
+        # the exit status is checked at the end of the iteration
+        @test_throws ProcessFailedException collect(stream |> falsecmd)
+        @test isempty(collect(okstatus(0:1) |> stream |> falsecmd))
+        @test isempty(collect(stream |> okstatus(0:1) |> falsecmd))
+        @test_throws ProcessFailedException collect(stream |> okstatus(1) |> truecmd)
+        # combined with `nul`, in either order and on its own
+        @test collect(nul |> stream |> `$printfcmd "a\\0b\\0"`) == ["a", "b"]
+        @test collect(stream |> nul |> `$printfcmd "a\\0b\\0"`) == ["a", "b"]
+        @test collect(["x y", "z"] |> stream |> nul |> catcmd) == ["x y", "z"]
+        @test collect(stream |> stream |> `$printfcmd "a"`) == ["a"]
+        # a stream passed to another command, and the marker applies to the next command only
+        @test stream |> `$printfcmd "b\na\n"` |> sortcmd == Base.CmdOutput("a\nb\n")
+        @test collect(stream(stream |> `$printfcmd "b\na\n"`) |> sortcmd) == ["a", "b"]
+        # an endless command ends once the next command stops reading, or once it is closed
+        lines = stream |> yescmd
+        @test lines |> `head -n2` == Base.CmdOutput("y\ny\n")
+        @test timedwait(() -> process_exited(lines.procs), 10) === :ok
+        lines = stream |> yescmd
+        @test first(lines) == "y"
+        close(lines)
+        @test timedwait(() -> process_exited(lines.procs), 10) === :ok
+    end
+
     @testset "lines of $(repr(text)), $(repr(separator))" for (text, separator, lines, whole) in (
             ("", '\n', [], ""),
             ("\n", '\n', [""], ""),

@@ -690,6 +690,30 @@ end
 show(io::IO, ::MIME"text/plain", output::CmdOutput) = (join(io, output, '\n'); nothing)
 
 """
+    Base.CmdLines
+
+Iterate over the lines of the output of a command while it runs, as a call with
+[`stream`](@ref) returns.
+
+The lines are split as for a [`Base.CmdOutput`](@ref), and the exit status is checked when the
+iteration reaches the end of the output. [`close`](@ref) closes the output, so that a command
+that still writes to it ends as when its reader goes away, and its exit status is not
+checked. Passing the iterator to another command closes it once that command stops reading.
+
+!!! compat "Julia 1.15"
+    This type requires at least Julia 1.15.
+"""
+struct CmdLines{L <: EachLine}
+    lines::L
+    procs::Union{Process, ProcessChain}
+end
+
+iterate(lines::CmdLines, state...) = iterate(lines.lines, state...)
+eltype(::Type{<:CmdLines}) = String
+IteratorSize(::Type{<:CmdLines}) = SizeUnknown()
+close(lines::CmdLines) = close(lines.procs.out)
+
+"""
     (command::AbstractCmd)()
     (command::AbstractCmd)(input)
     (command::AbstractCmd)(source::AbstractCmd)
@@ -708,7 +732,8 @@ Run `command` on `input` and return its output, or connect `source` to `command`
 Here `bytes` is an `AbstractVector{UInt8}`, and `iterable` is any other iterable, such as a
 vector or a generator. Its elements are written while the command runs, so a command that
 reads only part of its input, as ``Iterators.countfrom() |> `head -n3` `` does, also works with
-an endless iterator. With [`nul`](@ref), NUL characters take the place of newlines.
+an endless iterator. With [`nul`](@ref), NUL characters take the place of newlines, and with
+[`stream`](@ref), the call returns the lines while the command runs.
 
 Like [`read`](@ref), throw a [`ProcessFailedException`](@ref) if a process fails, unless
 [`okstatus`](@ref) accepts its exit code.
@@ -730,23 +755,25 @@ ABCD
 !!! compat "Julia 1.15"
     Calling a command requires at least Julia 1.15.
 """
-(cmd::AbstractCmd)() = call_command(cmd, devnull, '\n', nothing)
-(cmd::AbstractCmd)(input) = call_command(cmd, input, '\n', nothing)
+(cmd::AbstractCmd)() = call_command(cmd, devnull, '\n', nothing, false)
+(cmd::AbstractCmd)(input) = call_command(cmd, input, '\n', nothing, false)
 (cmd::AbstractCmd)(source::AbstractCmd) = pipeline(source, cmd)
 
 # Run `cmd` on `input`, accept the exit codes `codes` for its last process (or only 0 if
-# `codes` is `nothing`), and split its output into lines that end with `separator`.
-call_command(cmd::AbstractCmd, ::DevNull, separator::Char, codes) =
-    collect_output(open(cmd, "r", devnull), separator, codes)
-call_command(cmd::AbstractCmd, input::AbstractString, separator::Char, codes) =
-    collect_output(open(cmd, "r", IOBuffer(String(input))), separator, codes)
-call_command(cmd::AbstractCmd, input::CmdOutput, separator::Char, codes) =
-    call_command(cmd, input.text, separator, codes)
-call_command(cmd::AbstractCmd, input::AbstractVector{UInt8}, separator::Char, codes) =
-    collect_output(open(cmd, "r", IOBuffer(input)), separator, codes)
-call_command(cmd::AbstractCmd, source::AbstractCmd, separator::Char, codes) =
-    call_command(pipeline(source, cmd), devnull, separator, codes)
-function call_command(cmd::AbstractCmd, input, separator::Char, codes)
+# `codes` is `nothing`), and split its output into lines that end with `separator`, which
+# are collected or, if `streamed`, returned as an iterator.
+call_command(cmd::AbstractCmd, ::DevNull, separator::Char, codes, streamed::Bool) =
+    collect_output(open(cmd, "r", devnull), separator, codes, streamed)
+call_command(cmd::AbstractCmd, input::AbstractString, separator::Char, codes, streamed::Bool) =
+    collect_output(open(cmd, "r", IOBuffer(String(input))), separator, codes, streamed)
+call_command(cmd::AbstractCmd, input::CmdOutput, separator::Char, codes, streamed::Bool) =
+    call_command(cmd, input.text, separator, codes, streamed)
+call_command(cmd::AbstractCmd, input::AbstractVector{UInt8}, separator::Char, codes,
+             streamed::Bool) =
+    collect_output(open(cmd, "r", IOBuffer(input)), separator, codes, streamed)
+call_command(cmd::AbstractCmd, source::AbstractCmd, separator::Char, codes, streamed::Bool) =
+    call_command(pipeline(source, cmd), devnull, separator, codes, streamed)
+function call_command(cmd::AbstractCmd, input, separator::Char, codes, streamed::Bool)
     started = iterate(input)
     procs = open(cmd, "r+")
     writer = @async try
@@ -764,13 +791,25 @@ function call_command(cmd::AbstractCmd, input, separator::Char, codes)
         isepipe(procs.in, ex) || rethrow()
     finally
         close(procs.in)
+        input isa CmdLines && close(input)
     end
-    return collect_output(procs, separator, codes, writer)
+    return collect_output(procs, separator, codes, streamed, writer)
 end
 
 function collect_output(procs::Union{Process, ProcessChain}, separator::Char, codes,
-                        writer::Union{Task, Nothing}=nothing)
+                        streamed::Bool, writer::Union{Task, Nothing}=nothing)
+    if streamed
+        ondone = () -> (check_status(procs, codes, writer); nothing)
+        return CmdLines(EachLine(procs.out; ondone, delim=separator), procs)
+    end
     text = read(procs.out, String)
+    final = check_status(procs, codes, writer)
+    return CmdOutput(text, separator; exitcode=final.exitcode, termsignal=final.termsignal)
+end
+
+# Wait for `writer` and `procs`, throw a `ProcessFailedException` unless every process
+# succeeded, where the last one may exit with a code in `codes`, and return the last process.
+function check_status(procs::Union{Process, ProcessChain}, codes, writer::Union{Task, Nothing})
     isnothing(writer) || wait(writer)
     final = procs isa Process ? procs : last(procs.processes)
     if isnothing(codes)
@@ -783,15 +822,17 @@ function collect_output(procs::Union{Process, ProcessChain}, separator::Char, co
         end
         isempty(failed) || throw(ProcessFailedException(failed))
     end
-    return CmdOutput(text, separator; exitcode=final.exitcode, termsignal=final.termsignal)
+    return final
 end
 
-# An input marked for the next command, with the character that ends each of its lines and
-# the exit codes accepted for the command's last process (or `nothing` for only 0).
+# An input marked for the next command, with the character that ends each of its lines, the
+# exit codes accepted for the command's last process (or `nothing` for only 0), and whether
+# the call returns the lines while the command runs.
 struct MarkedInput{T, C}
     input::T
     separator::Char
     codes::C
+    streamed::Bool
 end
 
 """
@@ -820,9 +861,8 @@ julia> ["a b", "c"] |> nul |> `xargs -0 printf '[%s]'`
 !!! compat "Julia 1.15"
     This function requires at least Julia 1.15.
 """
-nul(input) = MarkedInput(input, '\0', nothing)
-nul(input::MarkedInput) = MarkedInput(input.input, '\0', input.codes)
-nul(::typeof(nul)) = nul(devnull)
+nul(input) = MarkedInput(input, '\0', nothing, false)
+nul(input::MarkedInput) = MarkedInput(input.input, '\0', input.codes, input.streamed)
 
 # The marker returned by `okstatus(codes)`.
 struct OkStatus{C}
@@ -859,14 +899,55 @@ a
 """
 okstatus(codes) = OkStatus(codes)
 
-(marker::OkStatus)(input) = MarkedInput(input, '\n', marker.codes)
-(marker::OkStatus)(input::MarkedInput) = MarkedInput(input.input, input.separator, marker.codes)
-(marker::OkStatus)(other::Union{OkStatus, typeof(nul)}) = marker(other(devnull))
-nul(marker::OkStatus) = nul(marker(devnull))
+(marker::OkStatus)(input) = MarkedInput(input, '\n', marker.codes, false)
+(marker::OkStatus)(input::MarkedInput) =
+    MarkedInput(input.input, input.separator, marker.codes, input.streamed)
+
+"""
+    stream(input)
+    stream
+
+Mark `input` for the next command, so that calling it returns the lines while it runs.
+
+The call then returns a [`Base.CmdLines`](@ref), an iterator over the lines, instead of a
+[`Base.CmdOutput`](@ref), so a large or endless output can be processed line by line. The
+lines are split as for `CmdOutput`. When the iteration reaches the end of the output, the exit
+status is checked and a failure throws as usual, while [`okstatus`](@ref) still decides which
+exit codes to accept. The exit code itself is not returned. If the iteration stops early, the
+command is not checked, and [`close`](@ref) on the iterator ends a command that still writes.
+Passing the iterator to another command writes its lines while both commands run, and closes
+it once that command stops reading.
+On its own, `stream` stands for no input, so ``stream |> `cmd` `` does what
+``eachline(`cmd`)`` does. Like [`nul`](@ref) and `okstatus`, with which it combines, the
+marker applies to the next command only.
+
+# Examples
+```jldoctest
+julia> [uppercase(line) for line in stream |> `printf 'a\\nb\\n'`]
+2-element Vector{String}:
+ "A"
+ "B"
+
+julia> stream |> `printf 'b\\na\\n'` |> `sort`
+a
+b
+```
+
+!!! compat "Julia 1.15"
+    This function requires at least Julia 1.15.
+"""
+stream(input) = MarkedInput(input, '\n', nothing, true)
+stream(input::MarkedInput) = MarkedInput(input.input, input.separator, input.codes, true)
+
+# A marker on its own stands for no input.
+const CmdMarker = Union{OkStatus, typeof(nul), typeof(stream)}
+(marker::OkStatus)(other::CmdMarker) = marker(other(devnull))
+nul(marker::CmdMarker) = nul(marker(devnull))
+stream(marker::CmdMarker) = stream(marker(devnull))
 
 (cmd::AbstractCmd)(input::MarkedInput) =
-    call_command(cmd, input.input, input.separator, input.codes)
-(cmd::AbstractCmd)(marker::Union{OkStatus, typeof(nul)}) = cmd(marker(devnull))
+    call_command(cmd, input.input, input.separator, input.codes, input.streamed)
+(cmd::AbstractCmd)(marker::CmdMarker) = cmd(marker(devnull))
 
 """
     run(command, args...; wait::Bool = true)

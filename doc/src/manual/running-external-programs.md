@@ -440,6 +440,20 @@ julia> success(output), isempty(output)
 (false, true)
 ```
 
+A call returns only when the command has finished. To process the lines while the command
+runs, for example of a command with a large or endless output, mark the input with
+[`stream`](@ref). The call then returns an iterator over the lines:
+
+```jldoctest
+julia> [uppercase(line) for line in stream |> `printf 'a\nb\n'`]
+2-element Vector{String}:
+ "A"
+ "B"
+```
+
+When the loop stops before the end of the output, [`close`](@ref) the iterator, so that a command
+that still writes ends.
+
 ### Avoiding Deadlock in Pipelines
 
 When reading and writing to both ends of a pipeline from a single process, it is important to

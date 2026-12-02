@@ -384,8 +384,10 @@ Base.detach
 Base.Cmd
 Core.@cmd
 Base.CmdOutput
+Base.CmdLines
 Base.nul
 Base.okstatus
+Base.stream
 Base.setenv
 Base.addenv
 Base.withenv
