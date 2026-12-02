@@ -1036,6 +1036,7 @@ export
     getpid,
     ignorestatus,
     kill,
+    nul,
     process_exited,
     process_running,
     run,

@@ -1987,17 +1987,36 @@ end
     @test isempty(Iterators.countfrom() |> truecmd)
     @test_throws ProcessFailedException Iterators.countfrom() |> falsecmd
 
-    @testset "lines of $(repr(text))" for (text, lines, whole) in (
-            ("", [], ""),
-            ("\n", [""], ""),
-            ("a", ["a"], "a"),
-            ("a\n", ["a"], "a"),
-            ("a\n\n", ["a", ""], "a"),
-            ("\na\nb", ["", "a", "b"], "\na\nb"),
-            ("a\r\nb\r\n\r\n", ["a", "b", ""], "a\r\nb"),
-            ("a\r", ["a\r"], "a\r"),
-            ("\xffa\n\xff", ["\xffa", "\xff"], "\xffa\n\xff"))
-        output = Base.CmdOutput(text)
+    @testset "nul" begin
+        @test collect(nul |> `$printfcmd "a b\\0c\\0"`) == ["a b", "c"]
+        @test ["x y", "z"] |> nul |> catcmd == Base.CmdOutput("x y\0z\0", '\0')
+        @test String(["x y", "z"] |> nul |> catcmd) == "x y\0z"
+        @test (i for i in 1:2) |> nul |> catcmd == Base.CmdOutput("1\0002\0", '\0')
+        @test nul("a\0b") |> catcmd == Base.CmdOutput("a\0b", '\0')
+        @test nul(nul(["a"])) |> catcmd == Base.CmdOutput("a\0", '\0')
+        @test nul |> nul |> truecmd == Base.CmdOutput("", '\0')
+        @test nul(`$printfcmd "a\\0"`) |> catcmd == Base.CmdOutput("a\0", '\0')
+        # the marker applies to the next command only
+        @test (["x", "y"] |> nul |> catcmd) |> catcmd == Base.CmdOutput("x\0y\0")
+        @test readlines(["a\nb", "c"] |> nul |> catcmd) == ["a", "b\0c\0"]
+        @test_throws ArgumentError Base.CmdOutput("", 'ä')
+    end
+
+    @testset "lines of $(repr(text)), $(repr(separator))" for (text, separator, lines, whole) in (
+            ("", '\n', [], ""),
+            ("\n", '\n', [""], ""),
+            ("a", '\n', ["a"], "a"),
+            ("a\n", '\n', ["a"], "a"),
+            ("a\n\n", '\n', ["a", ""], "a"),
+            ("\na\nb", '\n', ["", "a", "b"], "\na\nb"),
+            ("a\r\nb\r\n\r\n", '\n', ["a", "b", ""], "a\r\nb"),
+            ("a\r", '\n', ["a\r"], "a\r"),
+            ("\xffa\n\xff", '\n', ["\xffa", "\xff"], "\xffa\n\xff"),
+            ("a\0\0", '\0', ["a", ""], "a"),
+            ("a b\0c", '\0', ["a b", "c"], "a b\0c"),
+            ("a\r\0\n", '\0', ["a\r", "\n"], "a\r\0\n"),
+            ("a\nb\0", '\0', ["a\nb"], "a\nb"))
+        output = Base.CmdOutput(text, separator)
         @test collect(output) == lines
         @test length(output) == length(lines)
         @test isempty(output) == isempty(lines)
@@ -2006,8 +2025,9 @@ end
         @test sprint(print, output) == whole
         @test "<$output>" == "<$whole>"
         @test sprint(write, output) == text
-        @test sprint(show, MIME("text/plain"), output) == chomp(text)
-        @test repr(output) == "Base.CmdOutput($(repr(text)))"
+        @test sprint(show, MIME("text/plain"), output) == join(lines, '\n')
+        @test repr(output) == (separator == '\n' ? "Base.CmdOutput($(repr(text)))" :
+                               "Base.CmdOutput($(repr(text)), $(repr(separator)))")
         @test eval(Meta.parse(repr(output))) == output
     end
     @test_throws ArgumentError last(Base.CmdOutput(""))

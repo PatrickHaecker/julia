@@ -384,6 +384,7 @@ Base.detach
 Base.Cmd
 Core.@cmd
 Base.CmdOutput
+Base.nul
 Base.setenv
 Base.addenv
 Base.withenv

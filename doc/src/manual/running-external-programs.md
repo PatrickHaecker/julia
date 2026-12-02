@@ -420,6 +420,15 @@ julia> ["abc", "abcd", "def"] |> `grep abc` .|> uppercase |> `sort -r` |> first
 
 As with [`read`](@ref), a [`ProcessFailedException`](@ref) is thrown if a process fails.
 
+File names may contain newlines, so tools such as `find -print0` and `xargs -0` separate them
+with NUL characters. Marking the input with [`nul`](@ref) does the same for the next
+command, on the way in and on the way out:
+
+```jldoctest
+julia> ["a b", "c"] |> nul |> `xargs -0 printf '[%s]'`
+[a b][c]
+```
+
 ### Avoiding Deadlock in Pipelines
 
 When reading and writing to both ends of a pipeline from a single process, it is important to

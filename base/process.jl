@@ -555,21 +555,25 @@ read(cmd::AbstractCmd, ::Type{String}; cancel::CancelTokenArg=DEFAULT_CANCEL) =
     String(read(cmd; cancel))::String
 
 """
-    Base.CmdOutput(text::AbstractString)
+    Base.CmdOutput(text::AbstractString, separator::AbstractChar = '\\n')
 
 Represent the standard output `text` of a command, the result of calling a command.
 
-Iterating over it yields the lines of `text` as `AbstractString`s, split as by
-[`readlines`](@ref): a line ends with `"\\n"` or `"\\r\\n"`, and a final newline adds no empty
-line. So `"a\\n\\nb\\n"` has the lines `"a"`, `""` and `"b"`, and `"\\n"` has one empty line.
+Iterating over it yields the lines of `text` as `AbstractString`s. A line ends with the ASCII
+character `separator`, and a final separator adds no empty line. So with newlines,
+`"a\\n\\nb\\n"` has the lines `"a"`, `""` and `"b"`, and `"\\n"` has one empty line. As in
+[`readlines`](@ref), `"\\r\\n"` also ends a line when `separator` is `'\\n'`. The separator
+is `'\\0'` for a command called with [`nul`](@ref), and `'\\n'` otherwise.
 Like the characters of a `String`, the lines are found by iterating, so [`length`](@ref)
 takes time proportional to the length of `text`, and there is no indexing.
-Use [`collect`](@ref) to get a vector of lines.
+Use [`collect`](@ref) to get a vector of lines, and [`readlines`](@ref) to split `text` at
+newlines whatever the separator.
 
-[`String`](@ref) returns `text` without its trailing newlines, as command substitution in a
-shell does. [`print`](@ref) writes the same text, so string interpolation inserts the output
-as a shell would. [`write`](@ref) writes `text` unchanged, and so does passing the output to
-another command. The REPL shows `text` as a terminal would.
+[`String`](@ref) returns `text` without its trailing separators, as command substitution in a
+shell does with newlines. [`print`](@ref) writes the same text, so string interpolation
+inserts the output as a shell would. [`write`](@ref) writes `text` unchanged, and so does
+passing the output to another command. The REPL shows each line on a line of its own, which
+for newline-separated output is `text` as a terminal shows it.
 
 # Examples
 ```jldoctest
@@ -583,6 +587,9 @@ julia> String(output)
 
 julia> "<\$output>"
 "<b\\na>"
+
+julia> collect(Base.CmdOutput("a b\\0c\\0", '\\0')) == ["a b", "c"]
+true
 ```
 
 !!! compat "Julia 1.15"
@@ -590,71 +597,84 @@ julia> "<\$output>"
 """
 struct CmdOutput
     text::String
-    CmdOutput(text::AbstractString) = new(String(text))
+    separator::Char
+    function CmdOutput(text::AbstractString, separator::AbstractChar='\n')
+        isascii(separator) ||
+            throw(ArgumentError("separator must be an ASCII character, not $(repr(separator))"))
+        return new(String(text), separator)
+    end
 end
 
 eltype(::Type{CmdOutput}) = SubString{String}
 IteratorSize(::Type{CmdOutput}) = SizeUnknown()
 isempty(output::CmdOutput) = isempty(output.text)
 
+# The last index of the line that ends with the separator `sep` at index `i` of `text`.
+function line_stop(text::String, i::Int, sep::UInt8)
+    i -= 1
+    sep == UInt8('\n') && i > 0 && codeunit(text, i) == UInt8('\r') && (i -= 1)
+    return i
+end
+
 function iterate(output::CmdOutput, start::Int=1)
     text = output.text
     start > ncodeunits(text) && return nothing
-    newline = findnext(==(UInt8('\n')), codeunits(text), start)
-    if isnothing(newline)
+    sep = UInt8(output.separator)
+    found = findnext(==(sep), codeunits(text), start)
+    if isnothing(found)
         return raw_substring(text, start, ncodeunits(text) - start + 1), ncodeunits(text) + 1
     end
-    stop = newline - 1
-    stop >= start && codeunit(text, stop) == UInt8('\r') && (stop -= 1)
-    return raw_substring(text, start, stop - start + 1), newline + 1
+    return raw_substring(text, start, line_stop(text, found, sep) - start + 1), found + 1
 end
 
 function length(output::CmdOutput)
     text = output.text
     isempty(text) && return 0
-    unterminated = codeunit(text, ncodeunits(text)) != UInt8('\n')
-    return count(==(UInt8('\n')), codeunits(text)) + unterminated
+    sep = UInt8(output.separator)
+    unterminated = codeunit(text, ncodeunits(text)) != sep
+    return count(==(sep), codeunits(text)) + unterminated
 end
 
 function last(output::CmdOutput)
     text = output.text
     isempty(text) && throw(ArgumentError("collection must be non-empty"))
+    sep = UInt8(output.separator)
     stop = ncodeunits(text)
-    if codeunit(text, stop) == UInt8('\n')
-        stop -= 1
-        stop > 0 && codeunit(text, stop) == UInt8('\r') && (stop -= 1)
-    end
-    newline = findprev(==(UInt8('\n')), codeunits(text), stop)
-    start = isnothing(newline) ? 1 : newline + 1
+    codeunit(text, stop) == sep && (stop = line_stop(text, stop, sep))
+    found = findprev(==(sep), codeunits(text), stop)
+    start = isnothing(found) ? 1 : found + 1
     return raw_substring(text, start, stop - start + 1)
 end
 
-function strip_trailing_newlines(text::String)
+function strip_trailing_separators(output::CmdOutput)
+    text = output.text
+    sep = UInt8(output.separator)
     stop = ncodeunits(text)
-    while stop > 0 && codeunit(text, stop) == UInt8('\n')
-        stop -= 1
-        stop > 0 && codeunit(text, stop) == UInt8('\r') && (stop -= 1)
+    while stop > 0 && codeunit(text, stop) == sep
+        stop = line_stop(text, stop, sep)
     end
     return raw_substring(text, 1, stop)
 end
 
 function String(output::CmdOutput)
-    stripped = strip_trailing_newlines(output.text)
+    stripped = strip_trailing_separators(output)
     return ncodeunits(stripped) == ncodeunits(output.text) ? output.text : String(stripped)
 end
 
-print(io::IO, output::CmdOutput) = print(io, strip_trailing_newlines(output.text))
+print(io::IO, output::CmdOutput) = print(io, strip_trailing_separators(output))
 write(io::IO, output::CmdOutput) = write(io, output.text)
+readlines(output::CmdOutput; keep::Bool=false) = readlines(IOBuffer(output.text); keep)
 
 function show(io::IO, output::CmdOutput)
     show(io, CmdOutput)
     print(io, '(')
     show(io, output.text)
+    output.separator == '\n' || (print(io, ", "); show(io, output.separator))
     print(io, ')')
 end
 
 # The REPL adds the final newline itself.
-show(io::IO, ::MIME"text/plain", output::CmdOutput) = (write(io, chomp(output.text)); nothing)
+show(io::IO, ::MIME"text/plain", output::CmdOutput) = (join(io, output, '\n'); nothing)
 
 """
     (command::AbstractCmd)()
@@ -675,7 +695,7 @@ Run `command` on `input` and return its output, or connect `source` to `command`
 Here `bytes` is an `AbstractVector{UInt8}`, and `iterable` is any other iterable, such as a
 vector or a generator. Its elements are written while the command runs, so a command that
 reads only part of its input, as ``Iterators.countfrom() |> `head -n3` `` does, also works with
-an endless iterator.
+an endless iterator. With [`nul`](@ref), NUL characters take the place of newlines.
 
 Like [`read`](@ref), throw a [`ProcessFailedException`](@ref) if a process fails.
 A command that stops reading its standard input early, as `head` does, is not a failure,
@@ -696,25 +716,30 @@ ABCD
 !!! compat "Julia 1.15"
     Calling a command requires at least Julia 1.15.
 """
-(cmd::AbstractCmd)() = call_command(cmd, devnull)
-(cmd::AbstractCmd)(input) = call_command(cmd, input)
+(cmd::AbstractCmd)() = call_command(cmd, devnull, '\n')
+(cmd::AbstractCmd)(input) = call_command(cmd, input, '\n')
 (cmd::AbstractCmd)(source::AbstractCmd) = pipeline(source, cmd)
 
-# Run `cmd` on `input` and return its output.
-call_command(cmd::AbstractCmd, ::DevNull) = collect_output(open(cmd, "r", devnull))
-call_command(cmd::AbstractCmd, input::AbstractString) =
-    collect_output(open(cmd, "r", IOBuffer(String(input))))
-call_command(cmd::AbstractCmd, input::CmdOutput) = call_command(cmd, input.text)
-call_command(cmd::AbstractCmd, input::AbstractVector{UInt8}) =
-    collect_output(open(cmd, "r", IOBuffer(input)))
-function call_command(cmd::AbstractCmd, input)
+# Run `cmd` on `input` and split its output into lines that end with `separator`.
+call_command(cmd::AbstractCmd, ::DevNull, separator::Char) =
+    collect_output(open(cmd, "r", devnull), separator)
+call_command(cmd::AbstractCmd, input::AbstractString, separator::Char) =
+    collect_output(open(cmd, "r", IOBuffer(String(input))), separator)
+call_command(cmd::AbstractCmd, input::CmdOutput, separator::Char) =
+    call_command(cmd, input.text, separator)
+call_command(cmd::AbstractCmd, input::AbstractVector{UInt8}, separator::Char) =
+    collect_output(open(cmd, "r", IOBuffer(input)), separator)
+call_command(cmd::AbstractCmd, source::AbstractCmd, separator::Char) =
+    call_command(pipeline(source, cmd), devnull, separator)
+function call_command(cmd::AbstractCmd, input, separator::Char)
     started = iterate(input)
     procs = open(cmd, "r+")
     writer = @async try
         buf = IOBuffer()
         next = started
         while !isnothing(next)
-            println(buf, next[1])
+            print(buf, next[1])
+            write(buf, separator)
             position(buf) >= SZ_UNBUFFERED_IO && write(procs.in, take!(buf))
             next = iterate(input, next[2])
         end
@@ -725,15 +750,55 @@ function call_command(cmd::AbstractCmd, input)
     finally
         close(procs.in)
     end
-    return collect_output(procs, writer)
+    return collect_output(procs, separator, writer)
 end
 
-function collect_output(procs::Union{Process, ProcessChain}, writer::Union{Task, Nothing}=nothing)
+function collect_output(procs::Union{Process, ProcessChain}, separator::Char,
+                        writer::Union{Task, Nothing}=nothing)
     text = read(procs.out, String)
     isnothing(writer) || wait(writer)
     success(procs) || pipeline_error(procs)
-    return CmdOutput(text)
+    return CmdOutput(text, separator)
 end
+
+# An input marked for the next command, with the character that ends each of its lines.
+struct MarkedInput{T}
+    input::T
+    separator::Char
+end
+
+"""
+    nul(input)
+    nul
+
+Mark `input` for the next command, so that NUL characters separate lines instead of newlines.
+
+Each element of an iterable `input` is followed by `'\\0'`, and the output of the command is
+split at `'\\0'`, as with `find -print0` and `xargs -0`. A string, bytes or a
+[`Base.CmdOutput`](@ref) is passed unchanged, as without the marker, and a command as `input`
+is connected as by [`pipeline`](@ref) and run at once. On its own, `nul` stands for no input,
+as in ``nul |> `find . -print0` ``. The marker applies to the next command only, so
+passing the output on to another command splits that command's output at newlines again.
+Use [`readlines`](@ref) to split a NUL-separated output at newlines.
+
+# Examples
+```jldoctest
+julia> collect(nul |> `printf 'a b\\0c\\0'`) == ["a b", "c"]
+true
+
+julia> ["a b", "c"] |> nul |> `xargs -0 printf '[%s]'`
+[a b][c]
+```
+
+!!! compat "Julia 1.15"
+    This function requires at least Julia 1.15.
+"""
+nul(input) = MarkedInput(input, '\0')
+nul(input::MarkedInput) = MarkedInput(input.input, '\0')
+nul(::typeof(nul)) = nul(devnull)
+
+(cmd::AbstractCmd)(input::MarkedInput) = call_command(cmd, input.input, input.separator)
+(cmd::AbstractCmd)(::typeof(nul)) = cmd(nul(devnull))
 
 """
     run(command, args...; wait::Bool = true)
